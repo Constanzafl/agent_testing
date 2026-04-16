@@ -162,67 +162,41 @@ def buscar_medicamento(nombre_droga: str) -> str:
 
 @tool
 def analizar_pdf(pregunta: str) -> str:
-    """Busca información relevante en el documento PDF médico cargado.
-    Usar cuando el usuario pregunta sobre el contenido del documento local
-    o sobre guías/consensos que están en el PDF."""
+    """Busca información relevante en los documentos PDF médicos cargados.
+    Usar cuando el usuario pregunta sobre el contenido de los documentos."""
 
-    if not os.path.exists(PDF_PATH):
-        return (
-            f"No se encontró el archivo '{PDF_PATH}'. "
-            f"Configurá la variable MEDICAL_PDF_PATH con la ruta a tu PDF."
-        )
+    collection = st.session_state.get("pdf_collection", {})
+    if not collection:
+        return "No hay PDFs cargados. Pedile al usuario que suba un documento."
 
-    try:
-        doc = fitz.open(PDF_PATH)
+    keywords = pregunta.lower().split()
+    stopwords = {"qué", "que", "cuál", "cual", "cómo", "como", "el", "la",
+                  "los", "las", "de", "del", "en", "un", "una", "es", "son",
+                  "para", "por", "con", "se", "al", "y", "o", "a"}
+    keywords = [k for k in keywords if k not in stopwords and len(k) > 2]
 
-        # Extraer texto de todas las páginas
-        pages_text = []
-        for page_num, page in enumerate(doc, 1):
-            text = page.get_text()
-            if text.strip():
-                pages_text.append({"page": page_num, "text": text})
-        doc.close()
-
-        if not pages_text:
-            return "El PDF no contiene texto extraíble."
-
-        # Búsqueda simple por keywords
-        # (en producción usarías embeddings — como en tu proyecto RAG)
-        keywords = pregunta.lower().split()
-        # Filtrar stopwords básicas
-        stopwords = {"qué", "que", "cuál", "cual", "cómo", "como", "el", "la",
-                      "los", "las", "de", "del", "en", "un", "una", "es", "son",
-                      "para", "por", "con", "se", "al", "y", "o", "a"}
-        keywords = [k for k in keywords if k not in stopwords and len(k) > 2]
-
-        # Puntuar cada página según cuántos keywords contiene
-        scored_pages = []
-        for p in pages_text:
-            text_lower = p["text"].lower()
-            score = sum(1 for kw in keywords if kw in text_lower)
+    all_results = []
+    for doc_name, full_text in collection.items():
+        parrafos = [p.strip() for p in full_text.split("\n\n") if len(p.strip()) > 50]
+        for p in parrafos:
+            p_lower = p.lower()
+            score = sum(1 for kw in keywords if kw in p_lower)
             if score > 0:
-                scored_pages.append((score, p))
+                all_results.append((score, doc_name, p))
 
-        scored_pages.sort(key=lambda x: x[0], reverse=True)
+    all_results.sort(key=lambda x: x[0], reverse=True)
 
-        if not scored_pages:
-            return f"No se encontró contenido relevante para: '{pregunta}'"
+    if not all_results:
+        return f"No se encontró contenido relevante para: '{pregunta}'"
 
-        # Devolver las 2 páginas más relevantes (truncadas)
-        fragmentos = []
-        for score, p in scored_pages[:2]:
-            texto = p["text"][:1500]  # Limitar para no exceder contexto
-            fragmentos.append(
-                f"--- Página {p['page']} (relevancia: {score}) ---\n{texto}"
-            )
+    fragmentos = []
+    for score, doc_name, texto in all_results[:3]:
+        fragmentos.append(f"[{doc_name}] (relevancia: {score}):\n{texto[:1000]}")
 
-        return (
-            f"Contenido relevante del documento ({len(scored_pages)} páginas encontradas):"
-            f"\n\n" + "\n\n".join(fragmentos)
-        )
-
-    except Exception as e:
-        return f"Error al leer el PDF: {str(e)}"
+    return (
+        f"Contenido relevante de {len(collection)} documento(s):\n\n"
+        + "\n\n---\n\n".join(fragmentos)
+    )
 
 
 # =============================================================================
