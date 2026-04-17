@@ -34,44 +34,40 @@ st.caption("LangChain + Groq + PubMed + OpenFDA + PDF Analysis")
 
 
 # =============================================================================
-# SIDEBAR — Config
+# SIDEBAR
 # =============================================================================
 
 with st.sidebar:
     st.header("⚙️ Configuración")
+
     groq_key = os.getenv("GROQ_API_KEY")
     if groq_key:
         st.success("✅ Groq API Key cargada desde .env")
     else:
         st.error("⚠️ Falta GROQ_API_KEY en el archivo .env")
-  
-    # uploaded_pdf = st.file_uploader(
-    #     "📄 Subí un PDF médico (opcional)",
-    #     type=["pdf"],
-    #     help="El agente podrá consultar este documento",
-    # )
+
     uploaded_pdfs = st.file_uploader(
         "📄 Subí PDFs médicos adicionales (opcional)",
         type=["pdf"],
         accept_multiple_files=True,
     )
-    
+
     if st.session_state.get("pdf_collection"):
         st.success(f"📄 {len(st.session_state.pdf_collection)} documento(s) cargados")
         for name in st.session_state.pdf_collection:
             st.caption(f"• {name}")
-    
+
     if st.button("🗑️ Limpiar conversación"):
         st.session_state.messages = []
         st.session_state.chat_history = []
-        st.rerun() 
-            
+        st.rerun()
+
     st.divider()
     st.subheader("🔧 Tools disponibles")
     st.markdown("""
     - **🔬 PubMed** — Artículos científicos
     - **💊 OpenFDA** — Info de medicamentos
-    - **📄 PDF** — Análisis de documento
+    - **📄 PDF** — Análisis de documentos
     - **❤️ Riesgo CV** — Calculadora clínica
     """)
 
@@ -107,10 +103,12 @@ if "pdf_collection" not in st.session_state:
 
 # Cargar PDF default del .env (si existe y no se cargó ya)
 default_pdf = os.getenv("MEDICAL_PDF_PATH")
-if default_pdf and os.path.exists(default_pdf) and default_pdf not in st.session_state.pdf_collection:
-    text = extract_pdf_text(default_pdf)
-    if text:
-        st.session_state.pdf_collection[default_pdf] = text
+if default_pdf and os.path.exists(default_pdf):
+    pdf_name = os.path.basename(default_pdf)
+    if pdf_name not in st.session_state.pdf_collection:
+        text = extract_pdf_text(default_pdf)
+        if text:
+            st.session_state.pdf_collection[pdf_name] = text
 
 # Cargar PDFs subidos por la UI
 if uploaded_pdfs:
@@ -119,6 +117,7 @@ if uploaded_pdfs:
             text = extract_pdf_text(pdf_file)
             if text:
                 st.session_state.pdf_collection[pdf_file.name] = text
+
 
 # =============================================================================
 # TOOLS
@@ -213,37 +212,43 @@ def buscar_medicamento(nombre_droga: str) -> str:
 
 @tool
 def analizar_pdf(pregunta: str) -> str:
-    """Busca información relevante en el documento PDF médico cargado.
-    Usar cuando el usuario pregunta sobre el contenido del documento."""
+    """Busca información en los documentos PDF, guías clínicas y consensos cargados.
+    Usar cuando el usuario menciona: guía, documento, consenso, protocolo,
+    o pregunta sobre recomendaciones clínicas que podrían estar en los PDFs cargados.
+    SIEMPRE usar esta tool antes que PubMed si la pregunta parece referirse a un documento local."""
 
-    pdf_text = st.session_state.get("pdf_text")
-    if not pdf_text:
-        return "No hay un PDF cargado. Pedile al usuario que suba un documento."
+    collection = st.session_state.get("pdf_collection", {})
+    if not collection:
+        return "No hay PDFs cargados. Pedile al usuario que suba un documento."
 
-    # Búsqueda por keywords (mini-RAG sin embeddings)
     keywords = pregunta.lower().split()
     stopwords = {"qué", "que", "cuál", "cual", "cómo", "como", "el", "la",
                   "los", "las", "de", "del", "en", "un", "una", "es", "son",
                   "para", "por", "con", "se", "al", "y", "o", "a"}
     keywords = [k for k in keywords if k not in stopwords and len(k) > 2]
 
-    # Dividir en chunks por párrafos
-    parrafos = [p.strip() for p in pdf_text.split("\n\n") if len(p.strip()) > 50]
+    all_results = []
+    for doc_name, full_text in collection.items():
+        parrafos = [p.strip() for p in full_text.split("\n\n") if len(p.strip()) > 50]
+        for p in parrafos:
+            p_lower = p.lower()
+            score = sum(1 for kw in keywords if kw in p_lower)
+            if score > 0:
+                all_results.append((score, doc_name, p))
 
-    scored = []
-    for p in parrafos:
-        p_lower = p.lower()
-        score = sum(1 for kw in keywords if kw in p_lower)
-        if score > 0:
-            scored.append((score, p))
+    all_results.sort(key=lambda x: x[0], reverse=True)
 
-    scored.sort(key=lambda x: x[0], reverse=True)
-
-    if not scored:
+    if not all_results:
         return f"No se encontró contenido relevante para: '{pregunta}'"
 
-    fragmentos = [texto[:1000] for _, texto in scored[:3]]
-    return "Contenido relevante del documento:\n\n" + "\n\n---\n\n".join(fragmentos)
+    fragmentos = []
+    for score, doc_name, texto in all_results[:3]:
+        fragmentos.append(f"[{doc_name}] (relevancia: {score}):\n{texto[:1000]}")
+
+    return (
+        f"Contenido relevante de {len(collection)} documento(s):\n\n"
+        + "\n\n---\n\n".join(fragmentos)
+    )
 
 
 @tool
@@ -276,9 +281,9 @@ def calcular_riesgo_cv(
     return f"Score: {score}/10 — Riesgo: {nivel}\nRecomendación: {rec}"
 
 
-# # =============================================================================
-# # CALLBACK para mostrar tool calls en la UI
-# # =============================================================================
+# =============================================================================
+# CALLBACK — Razonamiento del agente
+# =============================================================================
 
 class StreamlitToolCallbackHandler(BaseCallbackHandler):
     """Muestra en Streamlit el razonamiento del agente."""
@@ -304,7 +309,6 @@ class StreamlitToolCallbackHandler(BaseCallbackHandler):
             self.steps[-1]["output"] = output
 
     def show_reasoning(self):
-        """Muestra el razonamiento completo en un expander."""
         if self.steps:
             with self.container.expander("🧠 Ver razonamiento del agente"):
                 for i, step in enumerate(self.steps, 1):
@@ -313,28 +317,6 @@ class StreamlitToolCallbackHandler(BaseCallbackHandler):
                         st.code(step["output"][:1000], language=None)
                     if i < len(self.steps):
                         st.caption("↓ El agente decidió que necesitaba más info...")
-
-#este no muestra el razonamiento completo
-# class StreamlitToolCallbackHandler(BaseCallbackHandler):
-#     """Muestra en Streamlit qué tools está usando el agente."""
-
-#     def __init__(self, container):
-#         self.container = container
-#         self.tool_outputs = []
-
-#     def on_tool_start(self, serialized, input_str, **kwargs):
-#         tool_name = serialized.get("name", "tool")
-#         emoji_map = {
-#             "buscar_pubmed": "🔬",
-#             "buscar_medicamento": "💊",
-#             "analizar_pdf": "📄",
-#             "calcular_riesgo_cv": "❤️",
-#         }
-#         emoji = emoji_map.get(tool_name, "🔧")
-#         self.container.info(f"{emoji} Usando **{tool_name}**...")
-
-#     def on_tool_end(self, output, **kwargs):
-#         self.tool_outputs.append(output)
 
 
 # =============================================================================
@@ -348,22 +330,22 @@ def get_agent_executor(_groq_key: str):
     tools = [buscar_pubmed, buscar_medicamento, analizar_pdf, calcular_riesgo_cv]
 
     prompt = ChatPromptTemplate.from_messages([
-            (
-                "system",
-                "Sos un asistente médico avanzado para profesionales de la salud.\n"
-                "Tenés acceso a estas herramientas:\n"
-                "- analizar_pdf: para consultar guías clínicas, consensos y documentos cargados. "
-                "PRIORIZÁ esta tool cuando el usuario mencione 'guía', 'consenso', 'documento' o 'protocolo'.\n"
-                "- buscar_pubmed: para buscar artículos científicos en PubMed\n"
-                "- buscar_medicamento: para info de drogas en OpenFDA (nombres en inglés)\n"
-                "- calcular_riesgo_cv: para evaluar riesgo cardiovascular\n\n"
-                "Podés combinar múltiples herramientas si es necesario.\n"
-                "Respondé en español. Citá fuentes cuando uses PubMed o OpenFDA.",
-            ),
-            MessagesPlaceholder(variable_name="chat_history"),
-            ("human", "{input}"),
-            ("placeholder", "{agent_scratchpad}"),
-        ])
+        (
+            "system",
+            "Sos un asistente médico avanzado para profesionales de la salud.\n"
+            "Tenés acceso a estas herramientas:\n"
+            "- analizar_pdf: para consultar guías clínicas, consensos y documentos cargados. "
+            "PRIORIZÁ esta tool cuando el usuario mencione 'guía', 'consenso', 'documento' o 'protocolo'.\n"
+            "- buscar_pubmed: para buscar artículos científicos en PubMed\n"
+            "- buscar_medicamento: para info de drogas en OpenFDA (nombres en inglés)\n"
+            "- calcular_riesgo_cv: para evaluar riesgo cardiovascular\n\n"
+            "Podés combinar múltiples herramientas si es necesario.\n"
+            "Respondé en español. Citá fuentes cuando uses PubMed o OpenFDA.",
+        ),
+        MessagesPlaceholder(variable_name="chat_history"),
+        ("human", "{input}"),
+        ("placeholder", "{agent_scratchpad}"),
+    ])
 
     agent = create_tool_calling_agent(llm, tools, prompt)
     return AgentExecutor(
@@ -379,7 +361,7 @@ def get_agent_executor(_groq_key: str):
 # CHAT UI
 # =============================================================================
 
-# Historial de mensajes
+# Historial de mensajes (para la UI de Streamlit)
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
@@ -427,3 +409,8 @@ if prompt := st.chat_input("Hacé una pregunta médica..."):
         st.session_state.messages.append({"role": "assistant", "content": response})
         st.session_state.chat_history.append(HumanMessage(content=prompt))
         st.session_state.chat_history.append(AIMessage(content=response))
+
+        # Limitar memoria para no exceder contexto del LLM
+        MAX_HISTORY = 20
+        if len(st.session_state.chat_history) > MAX_HISTORY:
+            st.session_state.chat_history = st.session_state.chat_history[-MAX_HISTORY:]
